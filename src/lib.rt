@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-leb128`: Production-Grade Pure-Rattle DWARF / WebAssembly `ULEB128`, `SLEB128`,
+//! `ZigZag` & Lexicographically Sortable Prefix-Varint Codec.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Strict WebAssembly Core Spec §5.2.2 `u32` (<= 5B), `u64` (<= 10B) & `u128` (<= 19B) `ULEB128`
+//!   codecs rejecting unused high bits in the terminal byte
+//! - Strict two's-complement signed `SLEB128` (`i32`, `i64`, `i128`) codecs enforcing terminal sign-extension bits
+//! - Padded fixed-width `encode_uleb128_padded` for Wasm binary relocation patching
+//! - Signed `ZigZag` (`i64 <-> u64`, `i128 <-> u128`) mapping small-magnitude signed integers to 1 byte
+//! - Byte-order-preserving `encode_sortable_u64` / `decode_sortable_u64` (`1..=9` bytes) where
+//!   `encode(a) < encode(b)` lexicographically iff `a < b` (ideal for B-Tree / LSM composite keys!).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leb128Error {
+    UnexpectedEof,
+    Overflow,
+    NonCanonicalPadding,
+    InvalidSortablePrefix,
+}
+
+// ---------------------------------------------------------------------------
+// Unsigned ULEB128 (`u32`, `u64`, `u128`)
+// ---------------------------------------------------------------------------
+
+pub fn encode_uleb128_u64(mut val: u64, out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+            out.push(byte);
+        } else {
+            out.push(byte);
+            break;
+        }
+    }
+    out.len() - start
+}
+
+/// Encodes `val` into exactly `width` (`1..=10`) ULEB128 bytes (used for WebAssembly relocation slots).
+pub fn encode_uleb128_padded_u64(mut val: u64, width: usize, out: &mut Vec<u8>) -> Result<(), Leb128Error> {
+    if !(1..=10).contains(&width) {
+        return Err(Leb128Error::Overflow);
+    }
+    for idx in 0..width {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if idx + 1 < width {
+            byte |= 0x80;
+        } else if val != 0 || (width == 10 && byte > 0x01) {
+            return Err(Leb128Error::Overflow);
+        }
+        out.push(byte);
+    }
+    Ok(())
+}
+
+/// Decodes a WebAssembly-compliant `u32` ULEB128 (`<= 5` bytes; terminal 5th byte must have `high 4 bits == 0`).
+pub fn decode_uleb128_u32(bytes: &[u8]) -> Result<(u32, usize), Leb128Error> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    for i in 0..5 {
+        let &b = bytes.get(i).ok_or(Leb128Error::UnexpectedEof)?;
+        if i == 4 && (b & 0xf0) != 0 {
+            return Err(Leb128Error::Overflow);
+        }
+        result |= ((b & 0x7f) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Ok((result, i + 1));
+        }
+        shift += 7;
+    }
+    Err(Leb128Error::Overflow)
+}
+
+/// Decodes a WebAssembly-compliant `u64` ULEB128 (`<= 10` bytes; terminal 10th byte must be `<= 0x01`).
+pub fn decode_uleb128_u64(bytes: &[u8]) -> Result<(u64, usize), Leb128Error> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for i in 0..10 {
+        let &b = bytes.get(i).ok_or(Leb128Error::UnexpectedEof)?;
+        if i == 9 && b > 0x01 {
+            return Err(Leb128Error::Overflow);
+        }
+        result |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok((result, i + 1));
+        }
+        shift += 7;
+    }
+    Err(Leb128Error::Overflow)
+}
+
+/// Same as `decode_uleb128_u64`, additionally rejecting overlong padded representations (`0x80 0x00`).
+pub fn decode_uleb128_u64_canonical(bytes: &[u8]) -> Result<(u64, usize), Leb128Error> {
+    let (v, used) = decode_uleb128_u64(bytes)?;
+    if used > 1 && bytes[used - 1] == 0 {
+        return Err(Leb128Error::NonCanonicalPadding);
+    }
+    Ok((v, used))
+}
+
+pub fn encode_uleb128_u128(mut val: u128, out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+            out.push(byte);
+        } else {
+            out.push(byte);
+            break;
+        }
+    }
+    out.len() - start
+}
+
+pub fn decode_uleb128_u128(bytes: &[u8]) -> Result<(u128, usize), Leb128Error> {
+    let mut result = 0u128;
+    let mut shift = 0u32;
+    for i in 0..19 {
+        let &b = bytes.get(i).ok_or(Leb128Error::UnexpectedEof)?;
+        if i == 18 && b > 0x03 {
+            return Err(Leb128Error::Overflow);
+        }
+        result |= ((b & 0x7f) as u128) << shift;
+        if (b & 0x80) == 0 {
+            return Ok((result, i + 1));
+        }
+        shift += 7;
+    }
+    Err(Leb128Error::Overflow)
+}
+
+// ---------------------------------------------------------------------------
+// Signed Two's-Complement SLEB128 (`i64`, `i128`)
+// ---------------------------------------------------------------------------
+
+pub fn encode_sleb128_i64(mut val: i64, out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    loop {
+        let byte = (val as u8) & 0x7f;
+        val >>= 7;
+        let sign_bit = (byte & 0x40) != 0;
+        if (val == 0 && !sign_bit) || (val == -1 && sign_bit) {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+    out.len() - start
+}
+
+/// Decodes a WebAssembly-compliant `i64` SLEB128 (`<= 10` bytes, checking unused sign-extension bits in byte 10!).
+pub fn decode_sleb128_i64(bytes: &[u8]) -> Result<(i64, usize), Leb128Error> {
+    let mut result = 0i64;
+    let mut shift = 0u32;
+    for i in 0..10 {
+        let &b = bytes.get(i).ok_or(Leb128Error::UnexpectedEof)?;
+        if i == 9 {
+            // In the 10th byte, only bit 0 is data (bit 63 of i64); bits 1..=6 must all match bit 0!
+            let low7 = b & 0x7f;
+            if (b & 0x80) != 0 || (low7 != 0x00 && low7 != 0x7f) {
+                return Err(Leb128Error::Overflow);
+            }
+        }
+        result |= ((b & 0x7f) as i64) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 {
+                result |= !0i64 << shift;
+            }
+            return Ok((result, i + 1));
+        }
+    }
+    Err(Leb128Error::Overflow)
+}
+
+pub fn encode_sleb128_i128(mut val: i128, out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    loop {
+        let byte = (val as u8) & 0x7f;
+        val >>= 7;
+        let sign_bit = (byte & 0x40) != 0;
+        if (val == 0 && !sign_bit) || (val == -1 && sign_bit) {
+            out.push(byte);
+            break;
+        } else {
+            out.push(byte | 0x80);
+        }
+    }
+    out.len() - start
+}
+
+pub fn decode_sleb128_i128(bytes: &[u8]) -> Result<(i128, usize), Leb128Error> {
+    let mut result = 0i128;
+    let mut shift = 0u32;
+    for i in 0..19 {
+        let &b = bytes.get(i).ok_or(Leb128Error::UnexpectedEof)?;
+        if i == 18 {
+            // 18 * 7 = 126 -> bits 0..=1 of 19th byte are bits 126..=127; bits 2..=6 must match bit 1!
+            let low7 = b & 0x7f;
+            let sign = (low7 & 0x02) != 0;
+            let valid = if sign { (low7 & 0x7c) == 0x7c } else { (low7 & 0x7c) == 0x00 };
+            if (b & 0x80) != 0 || !valid {
+                return Err(Leb128Error::Overflow);
+            }
+        }
+        result |= ((b & 0x7f) as i128) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if shift < 128 && (b & 0x40) != 0 {
+                result |= !0i128 << shift;
+            }
+            return Ok((result, i + 1));
+        }
+    }
+    Err(Leb128Error::Overflow)
+}
+
+// ---------------------------------------------------------------------------
+// ZigZag (`0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...`) & Lex-Sortable PrefixVarint
+// ---------------------------------------------------------------------------
+
+#[inline]
+pub const fn zigzag_encode_i64(x: i64) -> u64 {
+    ((x << 1) ^ (x >> 63)) as u64
+}
+
+#[inline]
+pub const fn zigzag_decode_i64(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ (-((z & 1) as i64))
+}
+
+#[inline]
+pub const fn zigzag_encode_i128(x: i128) -> u128 {
+    ((x << 1) ^ (x >> 127)) as u128
+}
+
+#[inline]
+pub const fn zigzag_decode_i128(z: u128) -> i128 {
+    ((z >> 1) as i128) ^ (-((z & 1) as i128))
+}
+
+/// Encodes `val` into a `1..=9` byte prefix-coded big-endian representation whose raw `Ord`
+/// byte comparison matches unsigned numerical comparison (`a < b <=> encode(a) < encode(b)`):
+/// - `k` leading `1` bits followed by a `0` bit in byte 0 (`k in 0..=7`) + `(7 - k)` high bits + `k` big-endian bytes,
+/// - or `0xFF` followed by 8 big-endian bytes for values `>= 2^56`!
+pub fn encode_sortable_u64(val: u64, out: &mut Vec<u8>) -> usize {
+    let start = out.len();
+    for k in 0..8usize {
+        let cap = 1u64 << (7 * (k + 1));
+        if val < cap {
+            let prefix_ones = if k == 0 { 0u8 } else { !((1u8 << (8 - k)) - 1) };
+            let high_shift = 8 * k;
+            let first = prefix_ones | ((val >> high_shift) as u8);
+            out.push(first);
+            for b_idx in (0..k).rev() {
+                out.push(((val >> (8 * b_idx)) & 0xff) as u8);
+            }
+            return out.len() - start;
+        }
+    }
+    out.push(0xFF);
+    out.extend_from_slice(&val.to_be_bytes());
+    9
+}
+
+pub fn decode_sortable_u64(bytes: &[u8]) -> Result<(u64, usize), Leb128Error> {
+    let &first = bytes.first().ok_or(Leb128Error::UnexpectedEof)?;
+    if first == 0xFF {
+        if bytes.len() < 9 {
+            return Err(Leb128Error::UnexpectedEof);
+        }
+        let v = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+        if v < (1u64 << 56) {
+            return Err(Leb128Error::NonCanonicalPadding);
+        }
+        return Ok((v, 9));
+    }
+    let k = first.leading_ones() as usize; // 0..=7
+    if bytes.len() < 1 + k {
+        return Err(Leb128Error::UnexpectedEof);
+    }
+    let low_mask = (1u8 << (7 - k)) - 1;
+    let mut val = (first & low_mask) as u64;
+    for &b in &bytes[1..=k] {
+        val = (val << 8) | (b as u64);
+    }
+    if k > 0 && val < (1u64 << (7 * k)) {
+        return Err(Leb128Error::NonCanonicalPadding);
+    }
+    Ok((val, 1 + k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dwarf_spec_canonical_uleb128_and_sleb128_vectors() {
+        // DWARF v5 Fig. C.4 / C.5 examples: 624485 -> [0xE5, 0x8E, 0x26]; -123456 -> [0xC0, 0xBB, 0x78]
+        let mut buf = Vec::new();
+        encode_uleb128_u64(624_485, &mut buf);
+        assert_eq!(buf, vec![0xE5, 0x8E, 0x26]);
+        assert_eq!(decode_uleb128_u64(&buf), Ok((624_485, 3)));
+
+        buf.clear();
+        encode_sleb128_i64(-123_456, &mut buf);
+        assert_eq!(buf, vec![0xC0, 0xBB, 0x78]);
+        assert_eq!(decode_sleb128_i64(&buf), Ok((-123_456, 3)));
+    }
+
+    #[test]
+    fn u64_i64_u128_and_i128_boundary_extremes_roundtrip() {
+        for &u in &[0u64, 1, 63, 64, 127, 128, u32::MAX as u64, i64::MAX as u64, u64::MAX] {
+            let mut b = Vec::new();
+            let n = encode_uleb128_u64(u, &mut b);
+            assert_eq!(decode_uleb128_u64_canonical(&b), Ok((u, n)));
+        }
+        for &s in &[i64::MIN, i64::MIN + 1, -65, -64, -1, 0, 1, 63, 64, i64::MAX] {
+            let mut b = Vec::new();
+            let n = encode_sleb128_i64(s, &mut b);
+            assert_eq!(decode_sleb128_i64(&b), Ok((s, n)));
+        }
+        for &u128_v in &[0u128, 1, (1u128 << 64) + 7, u128::MAX] {
+            let mut b = Vec::new();
+            let n = encode_uleb128_u128(u128_v, &mut b);
+            assert_eq!(decode_uleb128_u128(&b), Ok((u128_v, n)));
+        }
+        for &i128_v in &[i128::MIN, -1_000_000_000_000_000_000_000i128, -1, 0, 1, i128::MAX] {
+            let mut b = Vec::new();
+            let n = encode_sleb128_i128(i128_v, &mut b);
+            assert_eq!(decode_sleb128_i128(&b), Ok((i128_v, n)));
+        }
+    }
+
+    #[test]
+    fn wasm_strict_terminal_byte_unused_bit_overflow_checks() {
+        // 5-byte u32 with bit 4 set in 5th byte (0x10) overflows u32!
+        assert_eq!(
+            decode_uleb128_u32(&[0x80, 0x80, 0x80, 0x80, 0x10]),
+            Err(Leb128Error::Overflow)
+        );
+        // 10-byte u64 with terminal byte 0x02 overflows u64!
+        assert_eq!(
+            decode_uleb128_u64(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]),
+            Err(Leb128Error::Overflow)
+        );
+        // 10-byte i64 with invalid sign-extension terminal byte 0x02 MUST be rejected!
+        assert_eq!(
+            decode_sleb128_i64(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]),
+            Err(Leb128Error::Overflow)
+        );
+    }
+
+    #[test]
+    fn padded_wasm_relocation_uleb128_accepted_by_standard_rejected_by_canonical() {
+        let mut padded = Vec::new();
+        encode_uleb128_padded_u64(42, 5, &mut padded).unwrap();
+        assert_eq!(padded.len(), 5);
+        assert_eq!(decode_uleb128_u64(&padded), Ok((42, 5)));
+        assert_eq!(
+            decode_uleb128_u64_canonical(&padded),
+            Err(Leb128Error::NonCanonicalPadding)
+        );
+    }
+
+    #[test]
+    fn zigzag_bijection_across_64_and_128_bit_signed_ranges() {
+        assert_eq!(zigzag_encode_i64(0), 0);
+        assert_eq!(zigzag_encode_i64(-1), 1);
+        assert_eq!(zigzag_encode_i64(1), 2);
+        assert_eq!(zigzag_encode_i64(-2), 3);
+        for &v in &[i64::MIN, -999_999, -1, 0, 1, 999_999, i64::MAX] {
+            assert_eq!(zigzag_decode_i64(zigzag_encode_i64(v)), v);
+        }
+        for &v in &[i128::MIN, -1, 0, 1, i128::MAX] {
+            assert_eq!(zigzag_decode_i128(zigzag_encode_i128(v)), v);
+        }
+    }
+
+    #[test]
+    fn sortable_prefix_varint_preserves_exact_lexicographic_byte_ordering() {
+        let samples = [
+            0u64,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1u64 << 21) - 1,
+            1u64 << 21,
+            (1u64 << 56) - 1,
+            1u64 << 56,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut encoded_list = Vec::new();
+        for &v in &samples {
+            let mut b = Vec::new();
+            let n = encode_sortable_u64(v, &mut b);
+            assert_eq!(decode_sortable_u64(&b), Ok((v, n)));
+            encoded_list.push(b);
+        }
+        for w in encoded_list.windows(2) {
+            assert!(w[0] < w[1], "{:?} not < {:?}", w[0], w[1]);
+        }
+    }
+}
